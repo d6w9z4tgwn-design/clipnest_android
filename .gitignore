@@ -1,0 +1,14 @@
+.gradle/
+.tools/
+.export-deps/
+.private/
+**/build/
+local.properties
+*.jks
+*.keystore
+__pycache__/
+*.apk
+*.onnx
+*.pth
+*.index
+

@@ -1,0 +1,205 @@
+plugins {
+    id 'com.android.application'
+    id 'com.chaquo.python'
+}
+def generatedPython = layout.buildDirectory.dir('generated/clipnestPython')
+def desktop = rootProject.file('../youtube_lite_app')
+// connectedAndroidTest uninstalls its target when it finishes. Always give
+// instrumentation runs a disposable package so the user's real history,
+// settings and imported models can never be removed by the test runner.
+def isolatedInstrumentation = gradle.startParameter.taskNames.any {
+    def name = it.toLowerCase(Locale.ROOT)
+    name.contains('connected') && name.contains('androidtest')
+}
+android {
+    namespace 'jp.clipnest.android.mobile'
+    compileSdk 35
+    defaultConfig {
+        applicationId isolatedInstrumentation ? 'jp.clipnest.android.personal.testtarget' : 'jp.clipnest.android.personal'
+        minSdk 33
+        targetSdk 35
+        versionCode 25210
+        versionName '2.5.2-android.10'
+        ndk { abiFilters 'arm64-v8a' }
+        testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+        coreLibraryDesugaringEnabled true
+    }
+    packaging { jniLibs { useLegacyPackaging true } }
+    androidResources { noCompress += ['onnx','bin','wav'] }
+    sourceSets.main {
+        java.srcDir '../app/src/main/java'
+        java.exclude '**/MainActivity.java'
+        res.srcDir '../app/src/main/res'
+        if (providers.gradleProperty('personalModels').orNull == 'true') assets.srcDir rootProject.file(providers.gradleProperty('personalAssetsDir').orNull ?: '.private/assets')
+        assets.srcDir rootProject.file('.private/mobile-assets')
+    }
+    lint { abortOnError true }
+    buildFeatures { buildConfig true }
+}
+chaquopy {
+    defaultConfig { version '3.11'; buildPython '/opt/homebrew/bin/python3.11' }
+    sourceSets { main { srcDir generatedPython } }
+}
+dependencies {
+    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.5'
+    implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.29.0'
+    implementation 'io.github.junkfood02.youtubedl-android:library:0.18.1'
+    implementation 'io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1'
+    androidTestImplementation 'androidx.test:runner:1.6.2'
+    androidTestImplementation 'androidx.test.ext:junit:1.2.1'
+    testImplementation 'junit:junit:4.13.2'
+}
+// Read-only reuse: never copy the desktop DB, settings, cache, models or packaged app.
+tasks.register('syncClipNest', Sync) {
+    into generatedPython
+    from(desktop) {
+        include '*.py', 'static/**'
+        // VOICEVOX/Whisper have no self-contained ARM64 runtime in this APK;
+        // omit the dead module instead of exposing PC-only engine settings.
+        exclude 'launcher.py', 'asr_worker.py', 'rvc_worker.py', 'rvc_assets.py', 'rvc_runtime.py',
+                'rvc_service.py', 'static/modules/voice-dubbing.js'
+    }
+    doLast {
+        def root = generatedPython.get().asFile
+        def adapt = { String path, String before, String after ->
+            def target = new File(root, path)
+            def original = target.getText('UTF-8')
+            if (!original.contains(before)) throw new GradleException("Desktop integration changed: ${path}")
+            target.setText(original.replace(before, after), 'UTF-8')
+        }
+        adapt('static/index.html', '</head>', '<link rel="stylesheet" href="/core/android.css"><script type="module" src="/core/android.js"></script></head>')
+        adapt('static/modules/rvc-conversion.js', "const modelNote = text(hero, ''); modelNote.className = 'module-note';", "const separationMode = select(hero, '処理モード', [['fastest', '最速（軽量分離＋軽量音程）'], ['fast', '高速（軽量分離＋RMVPE）'], ['quality', '高品質（MDX-Net＋RMVPE）']]);\n    const savedSeparationMode = ctx.storage.get('rvcSeparationMode', 'fastest');\n    separationMode.value = ['fastest', 'fast', 'quality'].includes(savedSeparationMode) ? savedSeparationMode : 'fastest';\n    const startupChunks = select(hero, '開始前の先読み', [['4', '安定優先（22秒）'], ['2', '早く開始（11秒）']]);\n    const savedStartupChunks = ctx.storage.get('rvcStartupChunks', '4');\n    startupChunks.value = ['2', '4'].includes(savedStartupChunks) ? savedStartupChunks : '4';\n    const separationNote = text(hero, '最速は人声分離と音程検出を軽量化します。音程が不安定なら高速、BGMが声へ混ざる場合は高品質を選んでください。'); separationNote.className = 'module-note';\n    const modelNote = text(hero, ''); modelNote.className = 'module-note';")
+        adapt('static/modules/rvc-conversion.js', '      model.disabled = loading || importing;', '      model.disabled = loading || importing; separationMode.disabled = loading || importing || !!active; startupChunks.disabled = loading || importing || !!active;')
+        adapt('static/modules/rvc-conversion.js', "const payload = { videoId: video?.id, modelId: model.value, start, seconds, pitch, indexRate, device: device.value };", "const payload = { videoId: video?.id, modelId: model.value, start, seconds, pitch, indexRate, device: device.value, separationMode: separationMode.value };")
+        adapt('static/modules/rvc-conversion.js', "listen(ctx, model, 'change', () => { ctx.storage.set('modelId', model.value); changed(); });", "listen(ctx, model, 'change', () => { ctx.storage.set('modelId', model.value); changed(); });\n    listen(ctx, separationMode, 'change', () => { ctx.storage.set('rvcSeparationMode', separationMode.value); changed(); updateSpeed(); });\n    listen(ctx, startupChunks, 'change', () => { ctx.storage.set('rvcStartupChunks', startupChunks.value); changed(); updateSpeed(); });")
+        adapt('static/modules/rvc-conversion.js', '''const updateSpeed = () => { speedNote.textContent = `処理：${{ auto: '自動・GPU優先', cpu: 'CPU', mps: 'Apple GPU', cuda: 'NVIDIA GPU' }[device.value]} ／ モデルを再利用して次の区間を高速化`; };''', '''const updateSpeed = () => { const lead = Number(startupChunks.value) * 5.5; const mode = separationMode.value === 'fastest' ? '最速：軽量分離＋軽量音程＋16-bit転送' : separationMode.value === 'fast' ? '高速：軽量分離＋高精度RMVPE' : '高品質：MDX-Net＋RMVPE'; speedNote.textContent = `${mode} ／ 開始前に最大${lead}秒を準備`; };''')
+        adapt('static/modules/rvc-conversion.js', "button(advanced, '詳細調整を標準に戻す', () => { device.value = 'auto';", "button(advanced, '詳細調整を標準に戻す', () => { separationMode.value = 'fastest'; ctx.storage.set('rvcSeparationMode', 'fastest'); startupChunks.value = '4'; ctx.storage.set('rvcStartupChunks', '4'); device.value = 'auto';")
+        adapt('static/core/rvc_playback.js', 'nextSeconds = 20', 'nextSeconds = 5.5')
+        adapt('static/core/rvc_playback.js', '1000, 4, 8)', '1000, 5.5, 5.5)')
+        adapt('static/core/rvc_playback.js', '  async start() {', '  async start(startupChunks = 4) {')
+        adapt('static/core/rvc_playback.js', '    await this.waitForChunk(this.bootstrap(this.audio.currentTime));', '''    const first = this.bootstrap(this.audio.currentTime);
+    const duration = this.ctx.getCurrentVideo()?.duration || Infinity;
+    const count = Math.min(4, Math.max(2, Math.trunc(startupChunks) || 4));
+    const initial = [first];
+    for (let i = 1; i < count; i++) {
+      const start = first.start + i * first.nextSeconds;
+      if (start >= duration - 0.01) break;
+      const item = this.window(start, first.nextSeconds);
+      this.prefetched.add(start); initial.push(item);
+    }
+    // Keep the native two-job limit: fill the startup buffer in pairs instead
+    // of flooding the endpoint with work that would only wait for a slot.
+    const startupBuffer = (async () => {
+      for (let i = 0; i < initial.length; i += 2) {
+        await Promise.all(initial.slice(i, i + 2).map(item => this.ensure(item)));
+      }
+    })();
+    const last = initial[initial.length - 1];
+    await this.waitForChunk(first, startupBuffer, last.start + last.seconds);''')
+        adapt('static/core/rvc_playback.js', '  async waitForChunk(window) {', '  async waitForChunk(window, startupBuffer = Promise.resolve(), bufferedEnd = null) {')
+        adapt('static/core/rvc_playback.js', '      await this.ensure(window);', '''      await Promise.all([this.ensure(window), startupBuffer]);
+      // Start two downstream jobs before playback. Two ready chunks provide an
+      // additional eleven-second margin beyond the selected startup buffer.
+      if (bufferedEnd !== null) {
+        const duration = this.ctx.getCurrentVideo()?.duration || Infinity;
+        for (let i = 0; i < 2; i++) {
+          const start = bufferedEnd + i * window.nextSeconds;
+          if (start >= duration - 0.01 || this.prefetched.has(start)) continue;
+          this.prefetched.add(start);
+          this.ensure(this.window(start, window.nextSeconds)).catch(error => {
+            if (this.active && error.name !== 'AbortError') this.status('先読みを継続しています。');
+          });
+        }
+      }''')
+        adapt('static/core/rvc_playback.js', '    this.prefetched = new Set(); this.scheduled = new Map(); this.waiting = null;', '    this.prefetched = new Set(); this.scheduled = new Map(); this.waiting = null;\n    this.originalFallback = false; this.fallbackRetry = 0;')
+        adapt('static/core/rvc_playback.js', 'if (this.cache.size <= 4) break;', 'if (this.cache.size <= 8) break;')
+        adapt('static/core/rvc_playback.js', '    this.active = false; this.invalidate(); this.cache.clear(); this.input.gain.value = 1;', '    this.active = false; this.originalFallback = false; this.invalidate(); this.cache.clear(); this.input.gain.value = 1;')
+        adapt('static/core/rvc_playback.js', '    this.active = true; this.input.gain.value = 0;', '    this.active = true; this.originalFallback = false; this.fallbackRetry = 0; this.input.gain.value = 0;')
+        adapt('static/core/rvc_playback.js', '  volume() {', '''  continueWithOriginal(window) {
+    const { start } = window;
+    if (!this.active || this.waiting?.start === start) return;
+    this.clearSound(); this.originalFallback = true;
+    this.input.gain.cancelScheduledValues(this.ac.currentTime);
+    this.input.gain.setValueAtTime(1, this.ac.currentTime);
+    this.ctx.events.dispatchEvent(new CustomEvent('player:replacementresume'));
+    const marker = { start, epoch: this.epoch }; this.waiting = marker;
+    this.status('変換を先読み中です。追いつくまでは原音を止めずに再生します。');
+    this.ensure(window).then(() => {
+      if (!this.active || this.waiting !== marker || marker.epoch !== this.epoch) return;
+      this.waiting = null; this.fallbackRetry = 0; this.tick();
+    }).catch(error => {
+      if (!this.active || marker.epoch !== this.epoch || error.name === 'AbortError') return;
+      this.waiting = null; this.fallbackRetry = Date.now() + 3000;
+      this.status('変換を再試行しています。この区間は原音で再生します。');
+    });
+  }
+
+  volume() {''')
+        adapt('static/core/rvc_playback.js', '    if (!chunk) { void this.waitForChunk(this.at(position, this.pending) || this.bootstrap(position)); return; }', '''    if (!chunk) {
+      const pending = this.at(position, this.pending);
+      if (Date.now() >= this.fallbackRetry) this.continueWithOriginal(pending || this.window(Math.floor(position * 1000) / 1000, 5.5, 5.5));
+      return;
+    }
+    if (this.originalFallback) {
+      this.originalFallback = false;
+      const now = this.ac.currentTime;
+      this.input.gain.cancelScheduledValues(now);
+      this.input.gain.setValueAtTime(this.input.gain.value, now);
+      this.input.gain.linearRampToValueAtTime(0, now + 0.05);
+      this.status('変換が追いついたため、RVC音声へ復帰しました。');
+    }''')
+        adapt('static/modules/rvc-conversion.js', "[['auto', '自動（GPU優先・使えない場合はCPU）'], ['cpu', 'CPU（互換性優先）'], ['mps', 'Apple GPU'], ['cuda', 'NVIDIA GPU（CUDA環境が必要）']]", "[['cpu', 'Android CPU（端末内処理）']]")
+        adapt('static/modules/rvc-conversion.js', "const savedDevice = ctx.storage.get('device', 'auto');", "const savedDevice = 'cpu';")
+        adapt('static/modules/rvc-conversion.js', "const processor = { cpu: 'CPU', mps: 'Apple GPU', cuda: 'NVIDIA GPU' }[job.deviceUsed] || '';", "const processor = { cpu: 'CPU', 'nnapi+cpu': 'NNAPI＋CPU', mps: 'Apple GPU', cuda: 'NVIDIA GPU' }[job.deviceUsed] || '';")
+        adapt('static/modules/rvc-conversion.js', 'const task = queue.catch(() => {}).then(async () => {', 'const task = (async () => {')
+        adapt('static/modules/rvc-conversion.js', '      });\n      queue = task; return task;', '      })();\n      return task;')
+        adapt('static/modules/rvc-conversion.js', "import { createQualityPitch } from '/core/quality_pitch.js';", "import { createQualityPitch } from '/core/android_rvc_correction.js';")
+        adapt('static/modules/pitch-tempo.js', "import { createQualityPitch } from '/core/quality_pitch.js';", "import { createQualityPitch } from '/core/android_quality_pitch.js';")
+        adapt('static/modules/pitch-tempo.js', 'Signalsmith Stretchによる音質優先の音程・速度補正。', 'Android最適化WSOLAによる音程・速度補正。')
+        adapt('static/modules/pitch-tempo.js', "mode.add(new Option('音質優先：Signalsmith Stretch', 'signalsmith'));", "mode.add(new Option('音質優先：Android WSOLA', 'signalsmith'));")
+        adapt('static/modules/pitch-tempo.js', "mode.add(new Option('SoundTouch：速度と音程をまとめて補正', 'soundtouch'));", '')
+        adapt('static/modules/pitch-tempo.js', '音程：±12半音。音質優先モードはSignalsmith Stretch（WASM）で周波数成分を処理します。120msの解析窓と細かい重ね合わせを使用。大幅な低速化では音のにじみが残る場合があります。', '音程：±12半音。Android版はWebView向けWSOLAとLanczos補間を使用します。大幅な低速化では音のにじみが残る場合があります。')
+        adapt('static/modules/pitch-tempo.js', "const savedMode = ctx.storage.get('qualityTempoMode', 'signalsmith');", "const rawSavedMode = ctx.storage.get('qualityTempoMode', 'signalsmith');\n    const savedMode = rawSavedMode === 'soundtouch' ? 'signalsmith' : rawSavedMode;")
+        adapt('static/modules/pitch-tempo.js', "mode.value = ['signalsmith', 'soundtouch', 'browser'].includes(savedMode) ? savedMode : 'signalsmith';", "mode.value = ['signalsmith', 'soundtouch', 'browser'].includes(savedMode) ? savedMode : 'signalsmith';\n    if (node.degraded) { mode.replaceChildren(new Option('Android標準（音程保持）', 'browser')); mode.value = 'browser'; mode.disabled = true; }")
+        adapt('static/modules/pitch-tempo.js', "const pitch = slider(ctx, body, 'pitch', '音程', -12, 12, 1, 0, (v) => node.parameters.get('semitones').setValueAtTime(v, ac.currentTime), ' 半音');", "const pitch = slider(ctx, body, 'pitch', '音程', -12, 12, 1, 0, (v) => node.parameters.get('semitones').setValueAtTime(v, ac.currentTime), ' 半音');\n    if (node.degraded) { pitch.input.disabled = true; pitch.input.closest('label').hidden = true; text(body, 'このAndroid System WebViewでは独立ピッチ処理を起動できないため、音程を保った標準の速度変更を使用します。System WebViewを更新すると利用できる場合があります。').className = 'module-note'; }")
+        adapt('static/modules/rvc-conversion.js', "autoButton.hidden = device.value === 'auto';", 'autoButton.hidden = true;')
+        adapt('static/modules/rvc-conversion.js', "device.value = 'auto';", "device.value = 'cpu';")
+        adapt('static/modules/rvc-conversion.js', "const weights = field('RVCモデルファイル', 'file', '.pth');", "importBody.hidden = true; button(body, 'Android用モデルパックを読み込む', () => { playback.stop(); window.location.href = '/android/models'; }); const weights = field('RVCモデルファイル', 'file', '.pth');")
+        adapt('static/modules/rvc-conversion.js', '続く8秒、その後は20秒ずつ', '最初の11秒を並列準備し、以後も5.5秒ずつ')
+        adapt('static/modules/rvc-conversion.js', '4秒', '5.5秒')
+        adapt('static/modules/rvc-conversion.js', '最初の5.5秒ができたら再生し', '選択した11秒または22秒を並列準備してから再生し')
+        adapt('static/modules/rvc-conversion.js', '最初は現在位置から5.5秒だけ変換して再生します。最初の11秒を並列準備し、以後も', '開始前の先読みは、安定優先なら最大22秒、早く開始なら最大11秒を2本ずつ並列準備します。以後も')
+        adapt('static/modules/rvc-conversion.js', '変換が追いつかない場合は一時停止し、準備後に再開します。', '変換が追いつかない区間は原音のまま再生を続け、準備後にRVC音声へ戻ります。')
+        adapt('static/modules/rvc-conversion.js', '      await playback.start();', '      await playback.start(Number(startupChunks.value));')
+        adapt('static/modules/rvc-conversion.js', 'ずんだもんはこの端末の個人用プリセットです。モデルはアプリ本体とは別に保存し、公開版には同梱していません。', 'ずんだもんはこの個人用APKに内蔵しています。このAPK・モデルを公開しないでください。Androidでは.index検索は未対応です。')
+        adapt('static/modules/rvc-conversion.js', "text(advanced, '「寄せ方」は.indexによる特徴検索の割合です。高くするとモデルの特徴が強くなりますが、音がにじむ場合もあります。').className = 'module-note';", "indexSlider.set(0); indexSlider.input.closest('label').hidden = true; text(advanced, 'Android版は.index検索を使用しません。').className = 'module-note';")
+        // Module activation must not wait for WebView to resume a suspended
+        // AudioContext. Playback resumes it after the first converted chunk.
+        adapt('static/modules/rvc-conversion.js', '    const correction = await createQualityPitch(ctx.audioEngine.ensure(), ctx.audioEngine);', '    ctx.audioEngine.ensure();\n    void ctx.audioEngine.resume().catch(() => {});\n    const correction = await createQualityPitch(ctx.audioEngine.ensure(), ctx.audioEngine);')
+        adapt('static/core/rvc_playback.js', '    if (this.cache.has(next) && !this.scheduled.has(next)) {', '''    const videoDuration = this.ctx.getCurrentVideo()?.duration || Infinity;
+    const afterNext = next + chunk.nextSeconds;
+    if (afterNext < videoDuration - 0.01 && !this.prefetched.has(afterNext)) {
+      this.prefetched.add(afterNext);
+      this.ensure(this.window(afterNext, chunk.nextSeconds)).catch(error => {
+        if (this.active && error.name !== 'AbortError') this.status('先読みを継続しています。');
+      });
+    }
+    if (this.cache.has(next) && !this.scheduled.has(next)) {''')
+    }
+}
+tasks.register('verifyMobileTools') {
+    doLast {
+        def directory = rootProject.file('.private/mobile-assets/tools')
+        def infoFile = new File(directory, 'yt-dlp.json')
+        if (!infoFile.isFile()) throw new GradleException('Run python3 tools/fetch_mobile_ytdlp.py before building the Android client.')
+        def info = new groovy.json.JsonSlurper().parse(infoFile)
+        def bytes = new File(directory, 'yt-dlp').bytes
+        if (bytes.length != info.bytes || java.security.MessageDigest.getInstance('SHA-256').digest(bytes).encodeHex().toString() != info.sha256) throw new GradleException('yt-dlp asset verification failed')
+    }
+}
+tasks.named('preBuild').configure { dependsOn 'syncClipNest', 'verifyMobileTools', ':app:verifyPersonalAssets' }
+tasks.configureEach { if (name.endsWith('PythonSources')) dependsOn 'syncClipNest' }

@@ -1,0 +1,62 @@
+plugins { id 'com.android.application' }
+android {
+    namespace 'jp.clipnest.android'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'jp.clipnest.android.personal.lab'
+        minSdk 33
+        targetSdk 35
+        versionCode 5
+        versionName '0.1.4-aquos-cpu-lab'
+        ndk { abiFilters 'arm64-v8a' }
+        testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+        coreLibraryDesugaringEnabled true
+    }
+    buildFeatures { buildConfig true }
+    androidResources { noCompress += ['onnx', 'bin', 'wav'] }
+    if (providers.gradleProperty('personalModels').orNull == 'true') {
+        sourceSets.main.assets.srcDir rootProject.file(providers.gradleProperty('personalAssetsDir').orNull ?: '.private/assets')
+    }
+    buildTypes { release { minifyEnabled false } }
+    lint { abortOnError true }
+}
+dependencies {
+    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.5'
+    implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.29.0'
+    testImplementation 'junit:junit:4.13.2'
+    androidTestImplementation 'androidx.test:runner:1.6.2'
+    androidTestImplementation 'androidx.test.ext:junit:1.2.1'
+}
+
+tasks.register('verifyPersonalAssets') {
+    doLast {
+        if (providers.gradleProperty('personalModels').orNull != 'true') return
+        def assetRoot = providers.gradleProperty('personalAssetsDir').orNull ?: '.private/assets'
+        def directory = rootProject.file("${assetRoot}/models")
+        def manifestFile = new File(directory, 'manifest.json')
+        if (!manifestFile.isFile() || !rootProject.file("${assetRoot}/sample.wav").isFile()) {
+            throw new GradleException('Export and validate all four models and prepare sample.wav before building a personal APK.')
+        }
+        def manifest = new groovy.json.JsonSlurper().parse(manifestFile)
+        if (manifest.schema != 2 || manifest.separator?.architecture != 'MDX-Net' || manifest.files.size() != 5) throw new GradleException('Invalid model manifest')
+        manifest.files.each { name, expected ->
+            if (!(name in ['mdx.onnx', 'features.onnx', 'pitch.onnx', 'voice.onnx', 'mel.bin'])) {
+                throw new GradleException('Unexpected private asset name')
+            }
+            def asset = new File(directory, name)
+            if (!asset.isFile() || asset.length() != expected.bytes) throw new GradleException("Missing or incomplete asset: ${name}")
+            def digest = java.security.MessageDigest.getInstance('SHA-256')
+            asset.withInputStream { stream ->
+                byte[] buffer = new byte[65536]
+                int count
+                while ((count = stream.read(buffer)) != -1) digest.update(buffer, 0, count)
+            }
+            if (digest.digest().encodeHex().toString() != expected.sha256) throw new GradleException("Asset hash mismatch: ${name}")
+        }
+    }
+}
+tasks.named('preBuild').configure { dependsOn 'verifyPersonalAssets' }
